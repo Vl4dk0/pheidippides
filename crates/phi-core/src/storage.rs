@@ -238,7 +238,7 @@ pub(crate) struct Cache {
 }
 impl Cache {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = private_database(path)?;
+        let mut db = private_database(path)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, seq INTEGER UNIQUE NOT NULL, thread TEXT NOT NULL, channel TEXT NOT NULL, created INTEGER NOT NULL, raw TEXT NOT NULL, content TEXT NOT NULL);
@@ -251,30 +251,31 @@ impl Cache {
         CREATE TABLE IF NOT EXISTS pending_revocations(signature TEXT PRIMARY KEY,raw TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cursors(thread TEXT PRIMARY KEY,seq INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS histories(root TEXT PRIMARY KEY, json TEXT NOT NULL);")?;
-        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? < 2 {
-            let tx = db.unchecked_transaction()?;
-            tx.execute(
-                "UPDATE state SET value=? WHERE name LIKE 'activity/%'",
-                [crate::now().to_string()],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO state SELECT 'activity/'||thread,? FROM messages",
-                [crate::now().to_string()],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO observations SELECT 'message/'||id,thread FROM messages",
-                [],
-            )?;
-            tx.execute("INSERT OR IGNORE INTO observations SELECT 'reaction/'||r.raw,m.thread FROM reactions r JOIN messages m ON m.id=r.message", [])?;
-            tx.execute_batch("PRAGMA user_version=2")?;
-            tx.commit()?;
-        }
         if db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? < 3 {
-            // The cached settings are a copy of a server fact in the old signed shape; dropping them makes the
-            // next refresh fetch and verify the current record while history, pins and drafts stay.
-            let tx = db.unchecked_transaction()?;
-            tx.execute("DELETE FROM state WHERE name='settings'", [])?;
-            tx.execute_batch("PRAGMA user_version=3")?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version < 2 {
+                tx.execute(
+                    "UPDATE state SET value=? WHERE name LIKE 'activity/%'",
+                    [crate::now().to_string()],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO state SELECT 'activity/'||thread,? FROM messages",
+                    [crate::now().to_string()],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO observations SELECT 'message/'||id,thread FROM messages",
+                    [],
+                )?;
+                tx.execute("INSERT OR IGNORE INTO observations SELECT 'reaction/'||r.raw,m.thread FROM reactions r JOIN messages m ON m.id=r.message", [])?;
+                tx.execute_batch("PRAGMA user_version=2")?;
+            }
+            if version < 3 {
+                // The cached settings are a copy of a server fact in the old signed shape; dropping them makes the
+                // next refresh fetch and verify the current record while history, pins and drafts stay.
+                tx.execute("DELETE FROM state WHERE name='settings'", [])?;
+                tx.execute_batch("PRAGMA user_version=3")?;
+            }
             tx.commit()?;
         }
         Ok(Self { db })
@@ -630,21 +631,15 @@ fn private_database(path: &Path) -> Result<Connection> {
     if crate::private_file::is_link(path) {
         return Err(user("refusing symlink storage file"));
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)?;
-    // Tighten a pre-existing file before SQLite writes pages, -wal or -shm
-    // beside it; creation mode alone does not touch an older file.
-    crate::private_file::restrict_owner(path)?;
     // A filesystem path, not a SQLite URI, so Windows separators stay literal.
     // WAL matches the server: the default rollback journal holds a lock that
     // a second connection (a live client plus a reader) cannot share on Windows.
+    // Never open and close `path` outside SQLite: on POSIX, closing any fd for
+    // the same inode cancels every fcntl advisory lock this process holds on it.
     let db = Connection::open(path)?;
+    // Tighten permissions before SQLite writes pages, -wal or -shm beside the
+    // file (SQLite copies the db file's mode via fstat when creating -wal/-shm).
+    crate::private_file::restrict_owner(path)?;
     db.busy_timeout(std::time::Duration::from_secs(10))?;
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
     Ok(db)

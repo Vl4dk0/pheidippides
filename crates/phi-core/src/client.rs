@@ -204,6 +204,7 @@ impl Client {
         save_channel_key(key_store.as_ref(), &own_key)?;
         let mut cache = Cache::open(&store.cache_dir(&profile).join("cache.db"))?;
         cache.trust(sid, &bundle)?;
+        drop(cache);
         store.save_profile(&profile)?;
         Self::open_with_keystore(store, profile, None, false, key_store).await
     }
@@ -348,6 +349,7 @@ impl Client {
                 profile.name = meta.space_name;
             }
         }
+        drop(cache);
         store.save_profile(&profile)?;
         let mut client = Self::open_with_keystore(store, profile, None, false, key_store).await?;
         client.register_name(name).await?;
